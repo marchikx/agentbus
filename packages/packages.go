@@ -15,6 +15,7 @@ package packages
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -138,6 +139,7 @@ func refuse(field, why string, args ...any) *Refusal {
 var header = []string{"package", "kind", "version", "title", "description", "inputs", "uses", "spec"}
 
 // Parse reads one package from data, YAML or JSON, and checks it (Check).
+// JSON is YAML to YAML's reader, all but the JSON readYAML names.
 func Parse(data []byte) (Package, error) {
 	if len(data) > MaxSize {
 		return Package{}, refuse("", "a package is at most %d bytes (64 KiB)", MaxSize)
@@ -145,19 +147,7 @@ func Parse(data []byte) (Package, error) {
 	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
 		return Package{}, refuse("", "a package is UTF-8 text with no NUL")
 	}
-	dec := yaml.NewDecoder(bytes.NewReader(data))
-	var doc yaml.Node
-	if err := dec.Decode(&doc); err != nil {
-		if errors.Is(err, io.EOF) {
-			return Package{}, refuse("", "the package is empty")
-		}
-		return Package{}, notYAML(err)
-	}
-	var more yaml.Node
-	if err := dec.Decode(&more); !errors.Is(err, io.EOF) {
-		return Package{}, refuse("", "a package file holds one document")
-	}
-	tree, r := plain(&doc, "")
+	tree, r := readYAML(data)
 	if r != nil {
 		return Package{}, r
 	}
@@ -182,6 +172,142 @@ func secretLine(data []byte) int {
 		}
 	}
 	return 0
+}
+
+// readYAML reads data, one YAML document, into plain's tree. What YAML's
+// reader refuses and jsonOnly calls JSON is read as JSON (readJSON): a file
+// YAML's reader takes is read as it always was.
+func readYAML(data []byte) (any, *Refusal) {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	var doc yaml.Node
+	if err := dec.Decode(&doc); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, refuse("", "the package is empty")
+		}
+		if doc := bytes.TrimPrefix(data, bom); jsonOnly(doc) {
+			return readJSON(doc)
+		}
+		return nil, notYAML(err)
+	}
+	var more yaml.Node
+	if err := dec.Decode(&more); !errors.Is(err, io.EOF) {
+		return nil, refuse("", "a package file holds one document")
+	}
+	return plain(&doc, "")
+}
+
+// bom is the byte order mark some editors and shells put before UTF-8 text.
+// JSON's readers may skip it (RFC 8259, 8.1), and YAML's does.
+var bom = []byte("\xef\xbb\xbf")
+
+// readJSON reads data, JSON that jsonOnly said yes to, with encoding/json
+// and hands plain the nodes YAML's reader makes of the same values, so the
+// two formats have one set of rules.
+//
+// yaml.v3's reader takes neither \/ nor a character past U+FFFF written as
+// two \u escapes, and so refuses JSON as PHP's json_encode (every slash as
+// \/) and Python's json.dumps (an emoji as two \u escapes) write it by
+// default. (Seen 2026-12-20 with gopkg.in/yaml.v3 v3.0.1: "found unknown
+// escape character" and "found invalid Unicode character escape code".)
+func readJSON(data []byte) (any, *Refusal) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	return plain(nodeOf(dec), "")
+}
+
+// jsonOnly says whether data, which YAML's reader refused, is JSON that
+// encoding/json reads right. It is not when it holds half of a \u pair,
+// which encoding/json would turn into U+FFFD and say nothing, or a raw
+// character YAML does not call printable (a control character, DEL): YAML's
+// refusal of those stands.
+func jsonOnly(data []byte) bool {
+	if !json.Valid(data) || halfPair(data) {
+		return false
+	}
+	for _, r := range string(data) {
+		switch {
+		case r == '\t', r == '\n', r == '\r', r >= 0x20 && r <= 0x7E:
+		case r == 0x85, r >= 0xA0 && r <= 0xD7FF:
+		case r >= 0xE000 && r <= 0xFFFD && r != 0xFEFF, r >= 0x10000:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// halfPair says whether data, valid JSON, has a \u escape in the surrogate
+// range that is not one of a pair: a high one (D800 to DBFF) with no low one
+// (DC00 to DFFF) right after it, or a low one with no high one before it.
+// In valid JSON a backslash is only ever inside a string, and starts an
+// escape.
+func halfPair(data []byte) bool {
+	surrogate := func(i int) (rune, bool) {
+		if i+6 > len(data) || data[i] != '\\' || data[i+1] != 'u' {
+			return 0, false
+		}
+		n, err := strconv.ParseUint(string(data[i+2:i+6]), 16, 32)
+		return rune(n), err == nil && n >= 0xD800 && n <= 0xDFFF
+	}
+	for i := 0; i < len(data); i++ {
+		if data[i] != '\\' {
+			continue
+		}
+		r, ok := surrogate(i)
+		if !ok {
+			i++ // the escaped character, a second backslash too
+			continue
+		}
+		low, ok := surrogate(i + 6)
+		if r >= 0xDC00 || !ok || low < 0xDC00 {
+			return true
+		}
+		i += 11
+	}
+	return false
+}
+
+// nodeOf reads the next value of dec, which holds valid JSON, so no token
+// fails, as the node YAML's reader makes of the same value.
+func nodeOf(dec *json.Decoder) *yaml.Node {
+	scalar := func(tag, value string) *yaml.Node {
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: tag, Value: value}
+	}
+	tok, _ := dec.Token()
+	switch v := tok.(type) {
+	case json.Delim:
+		n := &yaml.Node{Kind: yaml.SequenceNode}
+		if v == '{' {
+			n.Kind = yaml.MappingNode
+		}
+		for dec.More() {
+			if v == '{' {
+				key, _ := dec.Token()
+				name, _ := key.(string)
+				n.Content = append(n.Content, scalar("!!str", name))
+			}
+			n.Content = append(n.Content, nodeOf(dec))
+		}
+		dec.Token() // the closing bracket or brace
+		return n
+	case json.Number:
+		// As YAML's reader has it: a whole number past 64 bits is a float,
+		// and a number past a float is a string.
+		_, small := strconv.ParseInt(v.String(), 10, 64)
+		_, large := strconv.ParseUint(v.String(), 10, 64)
+		if small == nil || large == nil {
+			return scalar("!!int", v.String())
+		}
+		if _, err := strconv.ParseFloat(v.String(), 64); err != nil {
+			return scalar("!!str", v.String())
+		}
+		return scalar("!!float", v.String())
+	case string:
+		return scalar("!!str", v)
+	case bool:
+		return scalar("!!bool", strconv.FormatBool(v))
+	}
+	return scalar("!!null", "null")
 }
 
 // notYAML is the refusal of a file YAML cannot read, with its line when the

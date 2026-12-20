@@ -136,6 +136,12 @@ func TestPackagesCheck(t *testing.T) {
 	if c := check(jsonDoc); !c.Valid {
 		t.Fatalf("json: %+v", c)
 	}
+	// JSON as PHP's json_encode and Python's json.dumps write it: a slash as
+	// \/, and a character past U+FFFF as two \u escapes.
+	escaped := strings.Replace(jsonDoc, `"description":"New."`, `"description":"Reads docs\/ \ud83d\ude80"`, 1)
+	if c := check(escaped); escaped == jsonDoc || !c.Valid || c.Package.Description != "Reads docs/ \U0001F680" {
+		t.Fatalf("json with JSON's own escapes: %+v", c)
+	}
 	if c := check(strings.Replace(jsonDoc, `"access":"subscription"`, `"access":"subscription","api_key":"x"`, 1)); c.Valid || c.Field != "spec.api_key" || !strings.HasPrefix(c.Error, "spec.api_key: ") {
 		t.Fatalf("a secret field: %+v", c)
 	}
