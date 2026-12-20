@@ -554,7 +554,7 @@ func (x *reportRig) reopen(change ...string) {
 	q.ReadReplyWith(reply)
 	x.q = q
 	x.read = func(kind string, after int64, limit int) ([]RecordEvent, error) {
-		ended, err := q.EndedTurns(nil, time.Now().Add(100*365*24*time.Hour), 1000)
+		ended, err := q.EndedTurns(nil, 1000)
 		if err != nil {
 			return nil, err
 		}

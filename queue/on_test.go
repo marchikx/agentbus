@@ -825,3 +825,45 @@ func TestDeliveryStaysInTheAskersTree(t *testing.T) {
 		}
 	}
 }
+
+// EndedTurns lists the ends in the order they ended, by their end numbers,
+// and passes none: an end written after the clock stepped back is earlier
+// than the end before it, and is still listed after it, from a cursor on
+// that one too.
+func TestEndedTurnsKeepTheirOrderWhenTheClockStepsBack(t *testing.T) {
+	q, c := open(t)
+	stopped := func(key string) Job {
+		j, err := q.Cancel(DefaultTeam, job(t, q, key).ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return j
+	}
+	turns := func(after *Job) string {
+		t.Helper()
+		list, err := q.EndedTurns(after, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, j := range list {
+			got = append(got, j.Turn)
+		}
+		return strings.Join(got, " ")
+	}
+	a := stopped("a")
+	c.add(-time.Minute)
+	b := stopped("b")
+	if !b.Ended.Before(*a.Ended) {
+		t.Fatalf("b ended at %s, a at %s: want b earlier", b.Ended, a.Ended)
+	}
+	if got, want := turns(nil), a.Turn+" "+b.Turn; got != want {
+		t.Errorf("from the first: %q, want %q", got, want)
+	}
+	if got := turns(&a); got != b.Turn {
+		t.Errorf("past a: %q, want %q", got, b.Turn)
+	}
+	if got := turns(&b); got != "" {
+		t.Errorf("past b: %q, want none", got)
+	}
+}

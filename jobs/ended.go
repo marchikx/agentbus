@@ -101,24 +101,35 @@ func commandEndedID(jobID string) string { return "evt_cn_" + jobID }
 // reconciler never writes turn.ended in the window of an unrelated request.
 const TurnEndedGrace = 5 * time.Second
 
-// RecordTurnEnds appends turn.ended for ended turn jobs that ended at or before
-// atOrBefore, oldest end first, from after (nil to start at the first). It
-// returns how many it stored, and the last ended turn job it reached, to pass
-// back as after next time: the sweep walks forward, and startup (after nil)
-// walks every ended turn job once. It is idempotent — a job whose turn.ended is
-// already in the record is appended again as a no-op (AppendOnce), so a
-// repeated or reset after costs a lookup, never a double — which is why it is
-// safe as the backstop for the finisher's window and for ends that never reach
-// the finisher. atOrBefore is the finisher's head start (TurnEndedGrace).
-func RecordTurnEnds(q *queue.Queue, rec appender, after *queue.Job, atOrBefore time.Time, limit int) (int, *queue.Job, error) {
-	list, err := q.EndedTurns(after, atOrBefore, limit)
+// RecordTurnEnds appends turn.ended for ended turn jobs, in the order they
+// ended (the queue's end numbers, never their times: queue.EndedTurns), from
+// after (nil to start at the first). It returns how many it stored, and the
+// ended turn job to pass back as after next time: the sweep walks forward,
+// and startup (after nil) walks every ended turn job once. It is idempotent —
+// a job whose turn.ended is already in the record is appended again as a
+// no-op (AppendOnce), so a repeated or reset after costs a lookup, never a
+// double — which is why it is safe as the backstop for the finisher's window
+// and for ends that never reach the finisher.
+//
+// now is the time now. An end stamped in the TurnEndedGrace before it is
+// left to the finisher, for a later call, and after stops before the first
+// end left: the ends behind it are recorded now, and read again next time as
+// no-ops. An end stamped after now, as one is once the clock is set back, is
+// not left: it is recorded now. So an end holds after back for
+// TurnEndedGrace of the clock at most, however far the clock moved.
+func RecordTurnEnds(q *queue.Queue, rec appender, after *queue.Job, now time.Time, limit int) (int, *queue.Job, error) {
+	list, err := q.EndedTurns(after, limit)
 	if err != nil {
 		return 0, after, err
 	}
 	n := 0
-	last := after
+	last, left := after, false
 	for i := range list {
 		j := list[i]
+		if j.Ended != nil && j.Ended.After(now.Add(-TurnEndedGrace)) && !j.Ended.After(now) {
+			left = true
+			continue
+		}
 		stored, err := recordTurnEnded(rec, j, j.Result, queue.TurnState(j.State), j.Reason, endedAt(j))
 		if err != nil {
 			return n, last, err
@@ -126,7 +137,9 @@ func RecordTurnEnds(q *queue.Queue, rec appender, after *queue.Job, atOrBefore t
 		if stored {
 			n++
 		}
-		last = &list[i]
+		if !left {
+			last = &list[i]
+		}
 	}
 	return n, last, nil
 }

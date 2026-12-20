@@ -126,6 +126,34 @@ func TestLostTurnsUsesItsIndex(t *testing.T) {
 	}
 }
 
+// The sweep asks the queue for ended turns every second (EndedTurns). It
+// searches jobs_end_seq for the jobs ended past its cursor, in order, never
+// every job.
+func TestEndedTurnsUsesItsIndex(t *testing.T) {
+	q, _ := open(t)
+	rows, err := q.db.Query("EXPLAIN QUERY PLAN "+endedTurnsSQL, 5, KindTurn, KindExec, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan = append(plan, detail)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	all := strings.Join(plan, " | ")
+	if !strings.HasPrefix(all, "SEARCH jobs USING INDEX jobs_end_seq (end_seq>?)") || strings.Contains(all, "SCAN") || strings.Contains(all, "TEMP B-TREE") {
+		t.Errorf("plan %q, want a search of jobs_end_seq from the cursor, in order", all)
+	}
+}
+
 // The turn list reads the jobs of its page by turn, and the jobs still
 // waiting. Each names its index: with no statistics the planner took
 // jobs_message, which reads every job of the team (2026-12-10 audit: 10 ms

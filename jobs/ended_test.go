@@ -312,3 +312,179 @@ func TestTurnEndedCarriesEndNumber(t *testing.T) {
 		t.Fatalf("turn.ended end_seq %d session %q; job end number %d, want it and %s", e.EndSeq, e.JobSession, j.EndSeq, session)
 	}
 }
+
+// clockQS is openQS with a clock the test sets.
+func clockQS(t *testing.T, now *time.Time) (*queue.Queue, *store.Store) {
+	t.Helper()
+	q, err := queue.Open(filepath.Join(t.TempDir(), "jobs.db"), func() time.Time { return *now }, "own_0123456789abcdef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "events.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { q.Close(); st.Close() })
+	return q, st
+}
+
+// stoppedTurn makes a turn and stops it while it is queued: an end the
+// finisher never writes.
+func stoppedTurn(t *testing.T, q *queue.Queue) queue.Job {
+	t.Helper()
+	j, _, err := q.Create(queue.DefaultTeam, queue.KindTurn, "", queue.Spec{Harness: "claude", Folder: "/x", Prompt: "hi"}, queue.Links{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j, err = q.Cancel(queue.DefaultTeam, j.ID); err != nil {
+		t.Fatal(err)
+	}
+	return j
+}
+
+// sweeper is the reconciler as control runs it: each sweep reads on from
+// where the last one got to, limit ends at most, and leaves the newest ends
+// to the finisher.
+type sweeper struct {
+	t      *testing.T
+	q      *queue.Queue
+	st     *store.Store
+	now    *time.Time
+	limit  int
+	cursor *queue.Job
+}
+
+func (s *sweeper) sweep() int {
+	s.t.Helper()
+	n, last, err := RecordTurnEnds(s.q, s.st, s.cursor, *s.now, s.limit)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	s.cursor = last
+	return n
+}
+
+func (s *sweeper) ended(j queue.Job) bool {
+	s.t.Helper()
+	ok, err := s.st.TurnEnded(j.Turn)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return ok
+}
+
+// A turn that ends after the clock stepped back gets its turn.ended: the
+// reconciler walks the ends by the queue's end numbers, so an end stamped
+// earlier than one it has already passed is still ahead of it.
+func TestRecordTurnEndsAfterTheClockStepsBack(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	q, st := clockQS(t, &now)
+	s := &sweeper{t: t, q: q, st: st, now: &now, limit: 50}
+	first := stoppedTurn(t, q)
+	now = now.Add(2 * TurnEndedGrace)
+	if n := s.sweep(); n != 1 {
+		t.Fatalf("the first end: stored %d turn.ended, want 1", n)
+	}
+	// The clock is set back a minute, and a second turn ends.
+	now = now.Add(-time.Minute)
+	second := stoppedTurn(t, q)
+	if !second.Ended.Before(*first.Ended) || second.EndSeq <= first.EndSeq {
+		t.Fatalf("the second end is at %s, number %d; the first at %s, number %d", second.Ended, second.EndSeq, first.Ended, first.EndSeq)
+	}
+	now = now.Add(2 * TurnEndedGrace)
+	if n := s.sweep(); n != 1 {
+		t.Errorf("the end after the clock stepped back: stored %d turn.ended, want 1", n)
+	}
+	if !s.ended(second) {
+		t.Fatal("the turn that ended after the clock stepped back has no turn.ended")
+	}
+}
+
+// An end the finisher still has its head start on holds up no end behind it,
+// and is not passed. The clock steps back two seconds between two ends, so
+// the later end is due first: it is recorded at once, and the earlier one
+// when its own time comes, from a cursor that waited before it.
+func TestRecordTurnEndsLeavesTheFinishersEndsWithoutPassingThem(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	q, st := clockQS(t, &now)
+	s := &sweeper{t: t, q: q, st: st, now: &now, limit: 50}
+	first := stoppedTurn(t, q)
+	now = now.Add(-2 * time.Second)
+	second := stoppedTurn(t, q)
+	// A second past the second end's head start, a second short of the
+	// first's.
+	now = now.Add(TurnEndedGrace + time.Second)
+	if n := s.sweep(); n != 1 || !s.ended(second) || s.ended(first) {
+		t.Fatalf("stored %d; the second has turn.ended: %v, the first: %v; want 1, true, false", n, s.ended(second), s.ended(first))
+	}
+	if s.cursor != nil {
+		t.Fatalf("the cursor passed %s, an end not recorded yet", s.cursor.Turn)
+	}
+	now = now.Add(2 * time.Second)
+	if n := s.sweep(); n != 1 || !s.ended(first) {
+		t.Fatalf("stored %d; the first has turn.ended: %v; want 1, true", n, s.ended(first))
+	}
+	if s.cursor == nil || s.cursor.ID != second.ID {
+		t.Fatalf("the cursor is not on the last end, %s", second.Turn)
+	}
+	if n := s.sweep(); n != 0 {
+		t.Fatalf("a sweep with nothing new stored %d, want 0", n)
+	}
+}
+
+// An end stamped after the time now, as one is when the clock is set back
+// after it, is recorded at once and holds nothing up: its stamp says nothing
+// of the finisher's head start, and the cursor would wait before it for as
+// long as the clock was set back. With more ends behind it than one sweep
+// reads, every one is recorded in the next sweeps, with no time passing.
+func TestRecordTurnEndsAnEndStampedAheadOfTheClockHoldsNothingUp(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	q, st := clockQS(t, &now)
+	s := &sweeper{t: t, q: q, st: st, now: &now, limit: 2}
+	ahead := stoppedTurn(t, q)
+	now = now.Add(-time.Hour)
+	behind := []queue.Job{stoppedTurn(t, q), stoppedTurn(t, q), stoppedTurn(t, q)}
+	now = now.Add(2 * TurnEndedGrace)
+	if n := s.sweep(); n != 2 || !s.ended(ahead) {
+		t.Fatalf("the first sweep stored %d; the end stamped ahead has turn.ended: %v; want 2, true", n, s.ended(ahead))
+	}
+	if n := s.sweep(); n != 2 {
+		t.Fatalf("the second sweep stored %d, want 2", n)
+	}
+	for i, j := range behind {
+		if !s.ended(j) {
+			t.Errorf("end %d behind the one stamped ahead has no turn.ended", i+1)
+		}
+	}
+}
+
+// A left end holds the cursor for the finisher's head start and no longer:
+// with more ends behind it than one sweep reads, the ones past the sweep's
+// reach wait that long, and are then all recorded.
+func TestRecordTurnEndsPastALeftEndWaitOnlyItsHeadStart(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	q, st := clockQS(t, &now)
+	s := &sweeper{t: t, q: q, st: st, now: &now, limit: 2}
+	left := stoppedTurn(t, q)
+	now = now.Add(-2 * time.Second)
+	behind := []queue.Job{stoppedTurn(t, q), stoppedTurn(t, q), stoppedTurn(t, q)}
+	now = now.Add(TurnEndedGrace + time.Second)
+	// The sweep reads the left end and the first behind it, again and again.
+	for i := 0; i < 3; i++ {
+		if s.sweep(); s.cursor != nil || s.ended(left) || !s.ended(behind[0]) || s.ended(behind[2]) {
+			t.Fatalf("sweep %d: the cursor moved: %v; turn.ended of the left end: %v, the first behind: %v, the last behind: %v; want false, false, true, false",
+				i+1, s.cursor != nil, s.ended(left), s.ended(behind[0]), s.ended(behind[2]))
+		}
+	}
+	now = now.Add(2 * time.Second)
+	s.sweep()
+	s.sweep()
+	for _, j := range append(behind, left) {
+		if !s.ended(j) {
+			t.Errorf("%s has no turn.ended once the left end's head start is over", j.Turn)
+		}
+	}
+	if s.cursor == nil || s.cursor.ID != behind[2].ID {
+		t.Fatal("the cursor is not on the last end")
+	}
+}

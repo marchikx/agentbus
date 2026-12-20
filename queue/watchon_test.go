@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-	"time"
 )
 
 // endedRecord stands in for the record's turn.ended events in queue tests,
@@ -18,7 +17,7 @@ func endedRecord(t *testing.T, q *Queue) (read RecordReader, last func() int64) 
 	seqOf := map[string]int64{}
 	var order []string
 	scan := func() {
-		ended, err := q.EndedTurns(nil, time.Now().Add(100*365*24*time.Hour), 1000)
+		ended, err := q.EndedTurns(nil, 1000)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -27,7 +27,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/staysup/agentbus/workspace"
 )
@@ -167,23 +166,22 @@ func (q *Queue) RegisterOn(team, event, subject, session, key string, maker Make
 	return o, nil
 }
 
-// EndedTurns lists turn and exec jobs that ended at or before atOrBefore, oldest end
-// first, from after (nil to start at the first), up to limit. The sweep's
-// reconciler (jobs.RecordTurnEnds) walks them to record each turn's end in the
-// record. atOrBefore is how the reconciler gives the finisher a head start: a
-// turn just ended is left to the finisher's own prompt turn.ended, and the
-// reconciler only backfills ends older than that window (and the ones the
-// finisher never writes: a lost runner, a cancel). The (ended, id) cursor is
-// stable because ended is set once, to a monotonic time, when a job ends.
-func (q *Queue) EndedTurns(after *Job, atOrBefore time.Time, limit int) ([]Job, error) {
-	var ended int64
-	var id string
-	if after != nil && after.Ended != nil {
-		ended, id = nanos(*after.Ended), after.ID
+// EndedTurns lists turn and exec jobs that ended, in the order they ended,
+// from after (nil to start at the first), up to limit. The sweep's reconciler
+// (jobs.RecordTurnEnds) walks them to record each turn's end in the record.
+//
+// The order and the cursor are the queue's end numbers (end_seq,
+// endNumbers), never a clock: ended is wall time, and an end can be stamped
+// earlier than the end before it (the clock stepped back, or the time was
+// read before the write got the connection). An end number is one more than
+// any given before, and the queue writes one transaction at a time, so every
+// end not yet listed is past after.
+func (q *Queue) EndedTurns(after *Job, limit int) ([]Job, error) {
+	var mark int64
+	if after != nil {
+		mark = after.EndSeq
 	}
-	rows, err := q.db.Query(`SELECT `+jobCols+` FROM jobs
-		WHERE kind IN (?, ?) AND ended IS NOT NULL AND ended <= ? AND (ended > ? OR (ended = ? AND id > ?)) AND NOT `+hiddenSQL+`
-		ORDER BY ended, id LIMIT ?`, KindTurn, KindExec, nanos(atOrBefore), ended, ended, id, limit)
+	rows, err := q.db.Query(endedTurnsSQL, mark, KindTurn, KindExec, limit)
 	if err != nil {
 		return nil, fmt.Errorf("queue: list ended turns: %w", err)
 	}
@@ -198,6 +196,13 @@ func (q *Queue) EndedTurns(after *Job, atOrBefore time.Time, limit int) ([]Job, 
 	}
 	return out, rows.Err()
 }
+
+// endedTurnsSQL reads the turn and exec jobs whose end number is past a
+// mark, in end order, by jobs_end_seq: never every job
+// (TestEndedTurnsUsesItsIndex).
+var endedTurnsSQL = `SELECT ` + jobCols + ` FROM jobs INDEXED BY jobs_end_seq
+	WHERE end_seq > ? AND kind IN (?, ?) AND NOT ` + hiddenSQL + `
+	ORDER BY end_seq LIMIT ?`
 
 // onByKey reads the on idempotency key names, or ErrNotFound: the on it made,
 // or the on it was bound to when it returned one already live (on_keys).

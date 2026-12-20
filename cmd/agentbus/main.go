@@ -1607,7 +1607,7 @@ func (s *service) sweep(svcLog *logfile.Log, name func(string) string) {
 				// this tick has its turn.ended in the record — after its
 				// run.ended — and is delivered this tick. Idempotent by
 				// job id; the finisher also writes it on its own path.
-				if n, last, err := jobs.RecordTurnEnds(s.queue, s.store, endedCursor, time.Now().Add(-jobs.TurnEndedGrace), 200); err != nil {
+				if n, last, err := jobs.RecordTurnEnds(s.queue, s.store, endedCursor, time.Now(), 200); err != nil {
 					svcLog.Printf("record.turn_ends_failed")
 				} else {
 					endedCursor = last

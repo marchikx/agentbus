@@ -75,7 +75,7 @@ func shown(t *testing.T, q *Queue, j Job, want bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ended, err := q.EndedTurns(nil, time.Now().Add(time.Hour*24*365*10), 1000)
+	ended, err := q.EndedTurns(nil, 1000)
 	if err != nil {
 		t.Fatal(err)
 	}
