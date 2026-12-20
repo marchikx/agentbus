@@ -184,7 +184,10 @@ func (q *Queue) EndedTurns(after *Job, atOrBefore time.Time, limit int) ([]Job, 
 		if err != nil {
 			return nil, fmt.Errorf("queue: list ended turns: %w", err)
 		}
-		if j.Ended.After(atOrBefore) {
+		// Stop at an end inside the finisher's head start. An end stamped after
+		// now (the clock was set back since) is not inside it: stopping there
+		// would hold every later end until the clock catches up.
+		if j.Ended.After(atOrBefore) && !j.Ended.After(q.now()) {
 			break
 		}
 		out = append(out, j)

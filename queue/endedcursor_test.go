@@ -30,8 +30,9 @@ func TestEndedTurnsAfterClockMovesBack(t *testing.T) {
 	}
 }
 
-// A clock correction can put a later end outside the grace period before an
-// earlier one. Do not pass the earlier end: it would then never be visited.
+// An end still inside the grace period stops the page, and the cursor does not
+// pass it. An end stamped after now (the clock was set back since) is not in
+// the grace period: it is listed at once and holds nothing up.
 // Unrelated job kinds do not hold up turn/command completion recovery.
 func TestEndedTurnsWaitsAtGracePeriod(t *testing.T) {
 	q, c := open(t)
@@ -52,19 +53,16 @@ func TestEndedTurnsWaitsAtGracePeriod(t *testing.T) {
 	recent := end(KindExec)
 	c.add(-time.Minute)
 	later := end(KindTurn)
-	page, err := q.EndedTurns(nil, c.now(), 10)
-	if err != nil || len(page) != 1 || page[0].ID != first.ID {
-		t.Fatalf("page passed an end still in grace: %+v, %v; want only %s", page, err, first.ID)
+	// first ended a second ago by this clock: it is in the grace period.
+	if page, err := q.EndedTurns(nil, c.now().Add(-time.Second), 10); err != nil || len(page) != 0 {
+		t.Fatalf("page passed an end still in grace: %+v, %v", page, err)
 	}
-	if got, err := q.EndedTurns(&page[0], c.now(), 10); err != nil || len(got) != 0 {
-		t.Fatalf("cursor passed the pending end: %+v, %v", got, err)
-	}
-	// At the boundary itself the end is eligible. Pages keep the order of
-	// commits, including a command, and skip the unrelated home job.
-	c.add(time.Minute)
+	// Once it is out of it, pages keep the order of commits, including a
+	// command and the end stamped a minute ahead of the clock, and skip the
+	// unrelated home job.
 	var got []string
-	last := &page[0]
-	for range 3 {
+	var last *Job
+	for range 4 {
 		page, err := q.EndedTurns(last, c.now(), 1)
 		if err != nil {
 			t.Fatal(err)
@@ -75,8 +73,8 @@ func TestEndedTurnsWaitsAtGracePeriod(t *testing.T) {
 		got = append(got, page[0].ID)
 		last = &page[0]
 	}
-	if !slices.Equal(got, []string{recent.ID, later.ID}) {
-		t.Fatalf("released pages %v, want %v", got, []string{recent.ID, later.ID})
+	if !slices.Equal(got, []string{first.ID, recent.ID, later.ID}) {
+		t.Fatalf("pages %v, want %v", got, []string{first.ID, recent.ID, later.ID})
 	}
 }
 
